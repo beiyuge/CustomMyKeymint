@@ -588,6 +588,9 @@ fn validate_main_config(main: &MainConfig) -> Result<()> {
             bail!("main.{field} must be [minimum, maximum] with 0 <= minimum <= maximum <= 250");
         }
     }
+    if !(1..=168).contains(&main.keybox_auto_update_interval_hours) {
+        bail!("main.keybox_auto_update_interval_hours must be between 1 and 168");
+    }
     Ok(())
 }
 
@@ -1002,6 +1005,13 @@ pub struct MainConfig {
     /// Hide the StrongBox system feature for newly started processes and disable OMK's
     /// StrongBox level once KeyMint restarts.
     pub mask_strongbox_feature: bool,
+    /// Periodically download the latest Yurikey keybox and install it as
+    /// keybox.xml. Enabling this is consent to overwrite the installed keybox
+    /// whenever the published Yurikey keybox changes; a manually installed
+    /// keybox is not preserved while this is enabled.
+    pub keybox_auto_update_yurikey: bool,
+    /// Hours between Yurikey keybox update checks while auto-update is enabled.
+    pub keybox_auto_update_interval_hours: u32,
 }
 
 fn deserialize_ta_delay_range<'de, D>(deserializer: D) -> Result<[u16; 2], D::Error>
@@ -1024,6 +1034,8 @@ impl Default for MainConfig {
             force_skip_system_biometric_hat_verification: true,
             retire_stale_keybox_bound_keys: true,
             mask_strongbox_feature: false,
+            keybox_auto_update_yurikey: false,
+            keybox_auto_update_interval_hours: 6,
         }
     }
 }
@@ -1678,6 +1690,47 @@ force_skip_system_biometric_hat_verification = true"#,
         fs::write(&path, &invalid_contents).unwrap();
         assert!(bootstrap_config_file_to_path(&path).is_err());
         assert_eq!(fs::read_to_string(&path).unwrap(), invalid_contents);
+    }
+
+    #[test]
+    fn keybox_auto_update_defaults_apply_to_existing_configs() {
+        let mut table: toml::Table =
+            toml::from_str(&toml::to_string_pretty(&ConfigFile::default()).unwrap()).unwrap();
+        let main = table.get_mut("main").and_then(toml::Value::as_table_mut).unwrap();
+        main.remove("keybox_auto_update_yurikey");
+        main.remove("keybox_auto_update_interval_hours");
+        let contents = toml::to_string_pretty(&table).unwrap();
+        let parsed = parse_config_file(&contents, false).unwrap().config_file;
+        assert!(!parsed.main.keybox_auto_update_yurikey);
+        assert_eq!(parsed.main.keybox_auto_update_interval_hours, 6);
+    }
+
+    #[test]
+    fn keybox_auto_update_settings_roundtrip() {
+        let mut config_file = ConfigFile::default();
+        config_file.main.keybox_auto_update_yurikey = true;
+        config_file.main.keybox_auto_update_interval_hours = 12;
+        let serialized = toml::to_string_pretty(&config_file).unwrap();
+        let parsed = parse_config_file(&serialized, false).unwrap().config_file;
+        assert_eq!(parsed.main, config_file.main);
+    }
+
+    #[test]
+    fn keybox_auto_update_interval_rejects_out_of_range_values() {
+        for value in ["0", "169"] {
+            let mut table: toml::Table =
+                toml::from_str(&toml::to_string_pretty(&ConfigFile::default()).unwrap()).unwrap();
+            let main = table.get_mut("main").and_then(toml::Value::as_table_mut).unwrap();
+            main.insert(
+                "keybox_auto_update_interval_hours".to_string(),
+                toml::Value::Integer(value.parse().unwrap()),
+            );
+            let contents = toml::to_string_pretty(&table).unwrap();
+            assert!(
+                parse_config_file(&contents, false).is_err(),
+                "accepted keybox_auto_update_interval_hours = {value}"
+            );
+        }
     }
 
     #[test]

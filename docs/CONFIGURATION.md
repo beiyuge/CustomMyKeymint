@@ -567,6 +567,11 @@ retire_stale_keybox_bound_keys = true
 # Hide StrongBox from Android's system feature list (applies after a userspace
 # restart) and from OMK (applies when keymint restarts).
 mask_strongbox_feature = false
+# Periodically download the latest Yurikey keybox and install it as
+# keybox.xml. Enabling this overwrites the installed keybox on every change.
+keybox_auto_update_yurikey = false
+# Hours between Yurikey keybox update checks (1-168).
+keybox_auto_update_interval_hours = 6
 
 [crypto]
 # Redacted placeholders only. Keep the generated 64-character values.
@@ -739,6 +744,38 @@ the new keybox identity.
 
 The value is read when keybox-bound retirement runs, so a saved change applies
 to the next keybox reload or keymint restart.
+
+#### `keybox_auto_update_yurikey`
+
+When `true`, keymint periodically downloads the latest keybox published by
+the Yurikey project (the `key` file in the `Yurii0307/yurikey` GitHub
+repository, which carries the keybox XML as base64) and installs it as
+`keybox.xml`. Yurikey keyboxes are remotely provisioned and expire within
+days, so this keeps the installed keybox current without a manual import.
+
+Enabling this is consent to overwrite the installed keybox: whenever the
+published keybox differs from the installed one, the published one replaces
+it. A manually installed keybox is not preserved while this is enabled. Set
+it back to `false` before installing a keybox from another source.
+
+A downloaded keybox is installed only after it passes the same structural
+validation as a manual install, every certificate in its chains is currently
+valid (not expired and not yet valid), and none of its certificate serial
+numbers appears as revoked or suspended on Google's attestation status list.
+A failed download or validation leaves the active keybox unchanged and is
+recorded in the keymint log with the keybox SHA-256 hashes involved. A
+successful replacement is picked up by the keybox watcher like any other
+install, so no restart is needed.
+
+The default is `false`. The setting is re-read on every check cycle, so
+editing it in `config.toml` takes effect without restarting keymint.
+
+#### `keybox_auto_update_interval_hours`
+
+Hours between Yurikey keybox update checks while
+`keybox_auto_update_yurikey` is enabled. The default is `6`; values from `1`
+to `168` are accepted. The first check runs about two minutes after keymint
+starts.
 
 ### `[crypto]`
 
@@ -1070,6 +1107,7 @@ empty value is valid. Its absence does not invalidate an available IMEI.
 | `[main].mask_strongbox_feature` | Restart keymint from the WebUI toggle for the OMK StrongBox level, and reboot the device before the hidden feature disappears from the system feature list. |
 | `[main].force_skip_system_biometric_hat_verification` | Applies to new checks after a valid save. |
 | `[main].ta_operation_delay_ms`, `ta_generation_delay_ms`, `ta_control_delay_ms` | Apply to new TA calls after a valid save; invalid ranges retain the previous configuration. |
+| `[main].keybox_auto_update_yurikey`, `keybox_auto_update_interval_hours` | Re-read on every update check cycle; no restart required. |
 | All `[crypto]` fields | Restart keymint; changing values can make keys unusable. |
 | `[trust].security_patch`, `os_patchlevel`, `vendor_patchlevel`, `boot_patchlevel` | Hot-apply as a group when no other `[trust]` field changes; otherwise restart keymint. |
 | `[trust].os_version` | Restart keymint. |

@@ -54,6 +54,15 @@ const GOOGLE_ATTESTATION_STATUS_REFRESH_INTERVAL: Duration = Duration::from_secs
 const BUNDLED_GOOGLE_ATTESTATION_STATUS: &str =
     include_str!("../template/google_attestation_status.json");
 
+const YURIKEY_KEYBOX_URL: &str = "https://raw.githubusercontent.com/Yurii0307/yurikey/main/key";
+const YURIKEY_KEYBOX_HOST: &str = "raw.githubusercontent.com";
+const YURIKEY_KEYBOX_PATH: &str = "/Yurii0307/yurikey/main/key";
+const MAX_YURIKEY_KEYBOX_ENCODED_BYTES: usize = 128 * 1024;
+const YURIKEY_KEYBOX_TIMEOUT: Duration = Duration::from_secs(30);
+const YURIKEY_KEYBOX_CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
+const YURIKEY_AUTO_UPDATE_INITIAL_DELAY: Duration = Duration::from_secs(120);
+const YURIKEY_AUTO_UPDATE_DISABLED_POLL: Duration = Duration::from_secs(60);
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum KeyboxFileState {
     Bundled,
@@ -1366,6 +1375,174 @@ pub fn install_keybox_xml(contents: &[u8]) -> Result<()> {
     write_keybox_xml(KEYBOX_PATH, xml)
 }
 
+/// Outcome of one Yurikey keybox auto-update check.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum YurikeyKeyboxUpdate {
+    /// The published keybox matches the installed one; nothing changed.
+    AlreadyCurrent { sha256: String },
+    /// A different published keybox passed validation and was installed.
+    Installed { previous_sha256: String, new_sha256: String },
+}
+
+fn is_allowed_yurikey_keybox_uri(uri: &Uri) -> bool {
+    if uri.scheme_str() != Some("https")
+        || uri.query().is_some()
+        || uri.path() != YURIKEY_KEYBOX_PATH
+    {
+        return false;
+    }
+    let Some(authority) = uri.authority() else {
+        return false;
+    };
+    let authority = authority.as_str();
+    if authority.contains('@') {
+        return false;
+    }
+    let host = match authority.strip_suffix(":443") {
+        Some(host) if !host.contains(':') => host,
+        Some(_) => return false,
+        None if authority.contains(':') => return false,
+        None => authority,
+    };
+    host.eq_ignore_ascii_case(YURIKEY_KEYBOX_HOST)
+}
+
+fn fetch_yurikey_keybox() -> Result<Vec<u8>> {
+    let requested_uri: Uri = YURIKEY_KEYBOX_URL.parse().context("Yurikey keybox URL is invalid")?;
+    let encoded = webui_http::download_https_utf8(
+        requested_uri,
+        &DownloadPolicy {
+            resource: "Yurikey keybox",
+            redirect_allowlist: "the fixed Yurikey keybox endpoint",
+            max_bytes: MAX_YURIKEY_KEYBOX_ENCODED_BYTES,
+            max_size_label: "128 KiB",
+            max_redirects: 0,
+            timeout: YURIKEY_KEYBOX_TIMEOUT,
+            connect_timeout: YURIKEY_KEYBOX_CONNECT_TIMEOUT,
+        },
+        is_allowed_yurikey_keybox_uri,
+    )?;
+    decode_yurikey_keybox(&encoded)
+}
+
+/// The Yurikey source publishes the keybox XML as base64 text. Whitespace in
+/// the published file (including line wrapping) carries no meaning, so it is
+/// removed before decoding.
+fn decode_yurikey_keybox(encoded: &str) -> Result<Vec<u8>> {
+    let compact: String = encoded.chars().filter(|c| !c.is_ascii_whitespace()).collect();
+    let decoded = STANDARD.decode(compact).context("Yurikey keybox is not valid base64")?;
+    if decoded.len() > MAX_KEYBOX_XML_BYTES {
+        bail!("decoded Yurikey keybox exceeds the {} byte limit", MAX_KEYBOX_XML_BYTES);
+    }
+    Ok(decoded)
+}
+
+fn keybox_contents_sha256(contents: &[u8]) -> Result<String> {
+    let digest = BoringSha256 {}
+        .hash(contents)
+        .map_err(|e| anyhow!("failed to hash keybox contents: {e:?}"))?;
+    Ok(hex::encode(digest))
+}
+
+/// Reject a candidate keybox when any certificate in either chain is expired
+/// or not yet valid. The manual install path intentionally keeps its existing
+/// compatibility semantics; the unattended updater must not swap in a keybox
+/// whose short-lived RKP chain has already lapsed.
+fn validate_keybox_chains_currently_valid(keybox: &KeyBox) -> Result<()> {
+    for info in [keybox.ec_info.as_ref(), keybox.rsa_info.as_ref()].into_iter().flatten() {
+        for certificate in &info.chain {
+            let (rest, parsed) = parse_x509_certificate(&certificate.encoded_certificate)
+                .map_err(|_| anyhow!("candidate keybox contains an unparsable certificate"))?;
+            if !rest.is_empty() || !parsed.validity().is_valid() {
+                bail!("candidate keybox certificate is expired, not yet valid, or malformed");
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Run one Yurikey keybox update check: download the published keybox and,
+/// when it differs from the installed one, validate and install it through
+/// the same path as a manual WebUI install. A failed check changes nothing.
+pub fn update_yurikey_keybox_once() -> Result<YurikeyKeyboxUpdate> {
+    let downloaded = fetch_yurikey_keybox()?;
+    let new_sha256 = keybox_contents_sha256(&downloaded)?;
+    let current = fs::read(KEYBOX_PATH)
+        .with_context(|| format!("failed to read keybox.xml from {KEYBOX_PATH}"))?;
+    let previous_sha256 = keybox_contents_sha256(&current)?;
+    if new_sha256 == previous_sha256 {
+        info!("Yurikey keybox auto-update: installed keybox is current (sha256 {new_sha256})");
+        return Ok(YurikeyKeyboxUpdate::AlreadyCurrent { sha256: new_sha256 });
+    }
+
+    // Same structural validation as a manual install, plus the checks an
+    // unattended replacement needs: every certificate must currently be
+    // valid, and no certificate may appear on Google's revocation list.
+    validate_keybox_xml(&downloaded)?;
+    let xml = str::from_utf8(&downloaded).expect("validated Yurikey keybox is UTF-8");
+    let keybox = KeyBox::from_xml_str(xml).context("Yurikey keybox validation failed")?;
+    validate_keybox_chains_currently_valid(&keybox)?;
+    let serials = keybox.certificate_serials()?;
+    let revocation = check_google_attestation_status(&serials)?;
+    if matches!(revocation, KeyboxRevocationStatus::Revoked | KeyboxRevocationStatus::Suspended) {
+        bail!(
+            "Yurikey keybox appears as {} on Google's attestation status list; refusing to install",
+            revocation.as_str()
+        );
+    }
+
+    install_keybox_xml(&downloaded)?;
+    info!(
+        "Yurikey keybox auto-update: installed keybox from {YURIKEY_KEYBOX_URL} \
+         (previous sha256 {previous_sha256}, new sha256 {new_sha256}, \
+         identity {}, revocation {})",
+        hex::encode(keybox.identity_digest()),
+        revocation.as_str()
+    );
+    Ok(YurikeyKeyboxUpdate::Installed { previous_sha256, new_sha256 })
+}
+
+static YURIKEY_AUTO_UPDATE_STARTED: OnceLock<()> = OnceLock::new();
+
+fn yurikey_auto_update_settings() -> (bool, Duration) {
+    let default_interval = Duration::from_secs(6 * 60 * 60);
+    let Some(config) = crate::config::CONFIG.get() else {
+        return (false, default_interval);
+    };
+    let Ok(config) = config.read() else {
+        return (false, default_interval);
+    };
+    let hours = u64::from(config.main.keybox_auto_update_interval_hours.clamp(1, 168));
+    (config.main.keybox_auto_update_yurikey, Duration::from_secs(hours * 60 * 60))
+}
+
+/// Spawn the Yurikey keybox auto-update loop. The loop stays inert until
+/// `main.keybox_auto_update_yurikey` is enabled in config.toml; the setting
+/// is re-read every cycle, so toggling it does not require a restart.
+pub fn spawn_yurikey_auto_update() {
+    if YURIKEY_AUTO_UPDATE_STARTED.set(()).is_err() {
+        return;
+    }
+    let spawned =
+        std::thread::Builder::new().name("omk-yurikey-keybox-update".to_string()).spawn(|| {
+            std::thread::sleep(YURIKEY_AUTO_UPDATE_INITIAL_DELAY);
+            loop {
+                let (enabled, interval) = yurikey_auto_update_settings();
+                if !enabled {
+                    std::thread::sleep(YURIKEY_AUTO_UPDATE_DISABLED_POLL);
+                    continue;
+                }
+                if let Err(error) = update_yurikey_keybox_once() {
+                    warn!("Yurikey keybox auto-update check failed: {error:#}");
+                }
+                std::thread::sleep(interval);
+            }
+        });
+    if let Err(error) = spawned {
+        error!("failed to spawn the Yurikey keybox auto-update thread: {error}");
+    }
+}
+
 /// Strict acceptance for a newly issued local RKP artifact. Ordinary Keybox import
 /// keeps its existing compatibility semantics; only the new issuer uses this gate.
 pub(crate) fn validate_issued_rkp_xml(contents: &[u8]) -> Result<()> {
@@ -2238,6 +2415,29 @@ w1IdYIg2Wxg7yHcQZemFQg==
             let (xml, root) = issued_fixture(ca, expired, usage);
             assert!(validate_issued_rkp_xml_with_roots(xml.as_bytes(), &[&root]).is_err());
         }
+    }
+
+    #[test]
+    fn yurikey_keybox_decodes_base64_with_whitespace() {
+        let encoded = STANDARD.encode(b"<AndroidAttestation/>");
+        let wrapped = format!("{}\n{}\r\n", &encoded[..8], &encoded[8..]);
+        assert_eq!(decode_yurikey_keybox(&wrapped).unwrap(), b"<AndroidAttestation/>");
+    }
+
+    #[test]
+    fn yurikey_keybox_rejects_invalid_base64() {
+        assert!(decode_yurikey_keybox("not-base64!").is_err());
+    }
+
+    #[test]
+    fn yurikey_candidate_validity_accepts_current_and_rejects_expired() {
+        let (xml, _) = issued_fixture(true, false, true);
+        let keybox = KeyBox::from_xml_str(&xml).unwrap();
+        validate_keybox_chains_currently_valid(&keybox).unwrap();
+
+        let (xml, _) = issued_fixture(true, true, true);
+        let keybox = KeyBox::from_xml_str(&xml).unwrap();
+        assert!(validate_keybox_chains_currently_valid(&keybox).is_err());
     }
 
     #[test]

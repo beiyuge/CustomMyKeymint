@@ -1269,6 +1269,7 @@ fn run() -> Result<()> {
     repair_omk_data_files();
 
     keybox::initialize().context("failed to initialize keybox runtime")?;
+    keybox::spawn_yurikey_auto_update();
 
     info!("setting uid/gid={} role=keystore", KEYSTORE_UID);
     set_keystore_identity()?;
